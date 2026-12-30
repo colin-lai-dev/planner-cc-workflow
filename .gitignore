@@ -1,0 +1,11 @@
+ntfy_topic.txt
+discord_webhook.txt
+discord_state.json
+projects.json
+github.json
+logs/
+run.lock
+STOP
+RELOAD
+__pycache__/
+*.bak
