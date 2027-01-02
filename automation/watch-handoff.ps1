@@ -281,6 +281,47 @@ function Invoke-GithubSync {
     } catch { Write-Status 'all' "備份錯誤：$($_.Exception.Message)" }
 }
 
+# --- usage limit: wait for the reset, then go on by itself ---
+$script:PausedUntil = [DateTime]::MinValue
+
+function Get-LimitReset([string]$text, [DateTime]$now) {
+    # "You've hit your 5-hour limit · resets 1am (Asia/Taipei)" -> when to go on; $null = no limit in the text.
+    if ($text -notmatch "(?i)(hit|reached) your [^\r\n]{0,40}limit") { return $null }
+    $fallback = $now.AddMinutes(30)
+    $m = [regex]::Match($text, '(?i)resets\s+(?:([A-Za-z]{3})[a-z]*\s+(\d{1,2})(?:,?\s*(?:at\s+)?|\s+))?(\d{1,2})(?::(\d{2}))?\s*(am|pm)')
+    if (-not $m.Success) { return $fallback }
+    $hour = [int]$m.Groups[3].Value % 12
+    if ($m.Groups[5].Value -ieq 'pm') { $hour += 12 }
+    $minute = 0
+    if ($m.Groups[4].Success) { $minute = [int]$m.Groups[4].Value }
+    try {
+        if ($m.Groups[1].Success) {
+            $month = 1 + [Array]::IndexOf(@('jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'), $m.Groups[1].Value.ToLowerInvariant())
+            if ($month -lt 1) { return $fallback }
+            $at = New-Object DateTime $now.Year, $month, ([int]$m.Groups[2].Value), $hour, $minute, 0
+            if ($at -lt $now.AddDays(-1)) { $at = $at.AddYears(1) }
+            if ($at -gt $now.AddDays(8)) { return $fallback }
+        } else {
+            $at = $now.Date.AddHours($hour).AddMinutes($minute)
+            if ($at -lt $now.AddMinutes(-5)) { $at = $at.AddDays(1) }
+            if ($at -gt $now.AddHours(6)) { return $fallback }
+        }
+    } catch { return $fallback }
+    if ($at -lt $now) { $at = $now }
+    return $at.AddMinutes(2)
+}
+
+function Reset-ForRetry([string]$path) {
+    # Ready again, with a note for the next run; the marker must be the last line.
+    $text = [IO.File]::ReadAllText($path, [Text.Encoding]::UTF8).Replace($ReadyMarker, '').TrimEnd()
+    if ($text -notmatch '(?m)^## 執行進度') { $text += "`n`n## 執行進度" }
+    $text += "`n`n- 【監看程式，$(Get-Date -Format 'yyyy-MM-dd HH:mm')】碰到用量上限而中斷，重置後自動接續。不要重頭來：先看 git status 與上面的執行進度，未 commit 的成果先確認可編譯再接著做。`n`n$ReadyMarker`n"
+    $tmp = Join-Path (Split-Path $path -Parent) ('.' + (Split-Path $path -Leaf).Substring(0, 3) + '.retry.tmp')
+    [IO.File]::WriteAllText($tmp, $text, $Utf8NoBom)
+    Set-StatusLine $tmp '狀態：待執行'
+    Move-Item -LiteralPath $tmp -Destination $path -Force
+}
+
 # --- running one instruction ---
 function Invoke-Handoff($proj, [IO.FileInfo]$file) {
     $num = $file.Name.Substring(0, 3)
@@ -305,6 +346,17 @@ function Invoke-Handoff($proj, [IO.FileInfo]$file) {
 
     $status = Get-StatusLine $file.FullName
     if ($status -like '狀態：待執行*' -or $status -like '狀態：執行中*') {
+        $tail = ''
+        try { $tail = [IO.File]::ReadAllText($log, [Text.Encoding]::UTF8) } catch {}
+        if ($tail.Length -gt 2000) { $tail = $tail.Substring($tail.Length - 2000) }
+        $until = Get-LimitReset $tail (Get-Date)
+        if ($exitCode -ne 0 -and $null -ne $until) {
+            Reset-ForRetry $file.FullName
+            $script:PausedUntil = $until
+            Write-Status $proj.Name "用量到上限：$($file.Name) 先停下，$($until.ToString('MM-dd HH:mm')) 自動接著做。"
+            Show-Notification "用量到上限，$($until.ToString('HH:mm')) 會自動繼續" "$($file.Name)`r`n不用做任何事，電腦開著就好。"
+            return
+        }
         Set-StatusLine $file.FullName '狀態：失敗（自動執行中斷，見 log）'
         $status = Get-StatusLine $file.FullName
     }
@@ -348,6 +400,7 @@ function Update-RcState([hashtable]$paused) {
 function Invoke-Check {
     # Runs ready instructions one by one (global, across projects) until none is runnable.
     while ($true) {
+        if ((Get-Date) -lt $script:PausedUntil) { return }
         $paused = Get-RcPaused
         Update-RcState $paused
         $cands = Get-Candidates $paused
